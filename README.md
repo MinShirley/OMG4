@@ -157,23 +157,32 @@ The weights reported in our paper are available for download on [Google Drive](h
 ```
 OMG4_RTGS_weights
 ├── N3DV
-│   ├── GS0.2_GP0.7
+│   ├── Large
 │   │   ├── coffee_martini.xz
 │   │   ├── cook_spinach.xz
 │   │   └── ...
-│   ├── GS0.2_GP0.8
-│   ├── GS0.2_GP0.9
-│   └── GS0.3_GP0.9
+│   ├── Medium
+│   ├── Small
+│   └── Tiny
 └── ENeRF
     ├── actor1_4_frame0.xz
     ├── actor1_4_frame300.xz
     └── ...
 ```
-Each N3DV folder corresponds to a sampling ratio (`--GS`) / pruning threshold (`--GP`) setting. ENeRF-Outdoor checkpoints are named `$scene_frame$start`; evaluate them with the matching `--start_frame`:
+The N3DV models come in four sizes, trained with the following sampling ratio (`--GS`) / pruning threshold (`--GP`):
+
+| Model | `--GS` | `--GP` |
+|---|---|---|
+| Large | 0.2 | 0.7 |
+| Medium | 0.2 | 0.8 |
+| Small | 0.3 | 0.9 |
+| Tiny | 0.2 | 0.9 |
+
+ENeRF-Outdoor checkpoints are named `$scene_frame$start`; evaluate them with the matching `--start_frame`:
 ```
 python test.py \
 --config ./configs/dynerf/cook_spinach.yaml \
---comp_checkpoint ./OMG4_RTGS_weights/N3DV/GS0.2_GP0.7/cook_spinach.xz
+--comp_checkpoint ./OMG4_RTGS_weights/N3DV/Large/cook_spinach.xz
 
 python test.py \
 --config ./configs/enerf/actor1_4.yaml \
