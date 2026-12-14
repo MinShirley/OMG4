@@ -65,7 +65,7 @@ def read_ply_geo_bin(ply_path: str) -> np.ndarray:
     assert ply_path.endswith('.ply'), 'Source path must be a .ply file.'
 
     ply_data = PlyData.read(ply_path).elements[0]
-    means = np.stack([ply_data.data[name] for name in ['x', 'y', 'z']], axis=1)  # shape (N, 3)
+    means = np.stack([ply_data.data[name] for name in ['x', 'y', 'z']], axis=1)
     return means
 
 
@@ -174,7 +174,6 @@ def compress_gaussian_params(
     # sort voxels
     voxelized_means = sorted_voxels(voxelized_means=voxelized_means, other_params=None)
     means_enc = None
-    # means_enc = devoxelize(voxelized_means=voxelized_means, means_min=means_min, means_max=means_max)
 
     torch.cuda.synchronize(); t0 = time.time()
     # compress and write to binary file
@@ -240,7 +239,7 @@ def decompress_gaussian_params(
 
     return means_dec, voxelized_means, means_min, means_max
 
-def compress_gpcc(x: torch.Tensor, gpcc_codec_path: str='/hdd/lms20031/mpeg-pcc-tmc13/build/tmc3/tmc3') -> bytes:
+def compress_gpcc(x: torch.Tensor, gpcc_codec_path: str="tmc3") -> bytes:
     """
     Compress geometry point cloud by GPCC codec.
     """
@@ -259,7 +258,7 @@ def compress_gpcc(x: torch.Tensor, gpcc_codec_path: str='/hdd/lms20031/mpeg-pcc-
 
     return strings
 
-def decompress_gpcc(strings: bytes, gpcc_codec_path: str='/hdd/lms20031/mpeg-pcc-tmc13/build/tmc3/tmc3') -> torch.Tensor:
+def decompress_gpcc(strings: bytes, gpcc_codec_path: str="tmc3") -> torch.Tensor:
     """
     Decompress geometry point cloud by GPCC codec.
     """

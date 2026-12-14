@@ -144,7 +144,6 @@ RasterizeGaussiansCUDA(
 		out_T.contiguous().data<float>(),
 
 		
-		// OMG accum_weights 추가
 		accum_weights_ptr.contiguous().data<float>(),  
 		accum_weights_count.contiguous().data<int>(),  
 		accum_max_count.contiguous().data<float>(),  
@@ -158,7 +157,6 @@ RasterizeGaussiansCUDA(
   CudaRasterizer::GeometryState geoState = CudaRasterizer::GeometryState::fromChunk(geo_ptr, P);
 
   torch::Tensor covs3D_com = torch::from_blob(geoState.cov3D, {P, 6}, float_opts);
-  // return 값 수정 필요-완
   return std::make_tuple(rendered, out_color, out_flow, out_depth, out_T, accum_weights_ptr, accum_weights_count, accum_max_count, radii, geomBuffer, binningBuffer, imgBuffer, covs3D_com, out_means3D);
 }
 

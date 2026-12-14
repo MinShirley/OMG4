@@ -51,16 +51,19 @@ def write_storage(save_dict, numG):
         '4D': 0.0
     }
 
-    xyz = save_dict['xyz']
+    # 1️⃣ XYZ (uint16 → 2 bytes)
+    xyz = save_dict['xyz']  # torch.Tensor
     byte['xyz'] = xyz.numel() * xyz.element_size() / 1024 / 1024
 
+    # 2️⃣ Scale
     for name in ['scale_code', 'scale_index']:
         for arr in save_dict[name]:
             if hasattr(arr, 'nbytes'):
                 byte['scale'] += arr.nbytes / 1024 / 1024
             else:
-                byte['scale'] += len(arr) * 4 / 1024 / 1024
+                byte['scale'] += len(arr) * 4 / 1024 / 1024  # int default 4 byte
 
+    # 3️⃣ Rotation
     for name in ['rotation_code', 'rotation_index']:
         for arr in save_dict[name]:
             if hasattr(arr, 'nbytes'):
@@ -68,6 +71,7 @@ def write_storage(save_dict, numG):
             else:
                 byte['rotation'] += len(arr) * 4 / 1024 / 1024
 
+    # 4️⃣ Appearance
     for name in ['app_code', 'app_index']:
         for arr in save_dict[name]:
             if hasattr(arr, 'nbytes'):
@@ -96,7 +100,6 @@ def write_storage(save_dict, numG):
         f"4D Extra: {byte['4D']:.3f} MB\n"
         f"Total: {byte['total']:.3f} MB\n"
     )
-
 
 
 def splitBy3(a):

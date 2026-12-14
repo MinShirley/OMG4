@@ -108,7 +108,14 @@ class OptimizationParams(ParamGroup):
         self.densify_until_num_points = -1
         self.final_prune_from_iter = -1
         self.sh_increase_interval = 1000
+        self.lambda_opa_mask = 0.0
+        self.lambda_rigid = 0.0
+        self.lambda_motion = 0.0
+        self.use_t_weight = 0
+        self.use_opacity_weight = 0
+        self.use_scale_t_weight = 0
         self.num_merge = 2
+        self.sim_reg = ""  #-0.1
         self.sim_cutoff = 0.7
         self.grid_size = 0.1
         self.t_grid_size = 2.0
@@ -120,11 +127,9 @@ class OptimizationParams(ParamGroup):
         self.svq3d_opt_iter = 1000
         self.svq4d_opt_iter = 1000
 
-        self.tau_GS = 0.2
-        self.tau_GP = 0.8
-        self.tau_sim = 0.0003
-
-        self.grid_exp_ratio = 1.2
+        self.keep_ratio = 0.0
+        self.v_cutoff = 0.0
+        self.t_cutoff = 0.0
 
         self.slice_scale = 0.0
         self.cluster_scale = 0.0

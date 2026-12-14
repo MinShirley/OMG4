@@ -33,7 +33,26 @@ from torch.nn.utils.rnn import pad_sequence
 from typing import List, Tuple
 from tqdm import tqdm
 
-def _flatten_groups_to_ragged(groups):
+def _rank(x: torch.Tensor) -> torch.Tensor:
+    """Average ranks (handles ties), float tensor same shape as x."""
+    order = torch.argsort(x)
+    ranks = torch.empty_like(x)
+    ranks[order] = torch.arange(x.numel(), dtype=x.dtype, device=x.device)
+    # average ties
+    sorted_x = x[order]
+    uniq, inv, counts = torch.unique(sorted_x, return_inverse=True, return_counts=True)
+    # mean rank per unique value
+    csum = torch.cumsum(counts, 0)
+    start = csum - counts                      # first index of each group
+    mean_rank = (start + csum - 1).to(x.dtype) / 2.0
+    ranks[order] = mean_rank[inv]
+    return ranks
+
+def rank_norm(x: torch.Tensor) -> torch.Tensor:
+    """Empirical CDF (average-rank for ties), in [0, 1]."""
+    return _rank(x) / (x.numel() - 1)
+
+def _flatten_groups_to_ragged(groups: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor]:
     device = groups[0].device if len(groups) else torch.device('cuda')
     G = len(groups)
     if G == 0:
@@ -46,12 +65,12 @@ def _flatten_groups_to_ragged(groups):
     return members, group_ids, G, starts, counts
 
 
-def _segment_sum(x, group_ids, G):
+def _segment_sum(x: torch.Tensor, group_ids: torch.Tensor, G: int) -> torch.Tensor:
     out = torch.zeros((G,) + x.shape[1:], device=x.device, dtype=x.dtype)
     out.index_add_(0, group_ids, x)
     return out
 
-def representatives_by_argmax(members, group_ids, G, w_xyz, eps=1e-12):
+def representatives_by_argmax(members: torch.Tensor, group_ids: torch.Tensor, G: int, w_xyz: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     device = w_xyz.device
     if members.numel() == 0 or G == 0:
         return torch.empty(0, dtype=torch.long, device=device)
@@ -67,15 +86,21 @@ def representatives_by_argmax(members, group_ids, G, w_xyz, eps=1e-12):
     return reps
 
 
-def representatives(self, eps=1e-12):
-    members = self._merge_members
+def representatives(self, policy: str = "first", eps: float = 1e-12) -> torch.Tensor:
+    """Return one representative global index per group according to policy."""
+    members   = self._merge_members
     group_ids = self._merge_group_ids
-    G = self._merge_G
-    starts = self._merge_starts
-    raw = torch.sigmoid(self.xyz_w_logits) + 1e-12
-    denom = _segment_sum(raw, group_ids, G) + 1e-12
-    w_xyz = raw / denom[group_ids]
-    return representatives_by_argmax(members, group_ids, G, w_xyz, eps)
+    G         = self._merge_G
+    starts    = self._merge_starts
+    if policy == "first":
+        return members[starts]
+    elif policy == "argmax":
+        raw = torch.sigmoid(self.xyz_w_logits) + 1e-12
+        denom = _segment_sum(raw, group_ids, G) + 1e-12
+        w_xyz = raw / denom[group_ids]
+        return representatives_by_argmax(members, group_ids, G, w_xyz, eps)
+    else:
+        raise ValueError(f"Unknown rep policy: {policy}")
 
 class GaussianModel:
 
@@ -332,7 +357,6 @@ class GaussianModel:
         rots = torch.zeros((fused_point_cloud.shape[0], 4), device="cuda")
         rots[:, 0] = 1
         if self.gaussian_dim == 4:
-            # dist_t = torch.clamp_min(distCUDA2(fused_times.repeat(1,3)), 1e-10)[...,None]
             dist_t = torch.zeros_like(fused_times, device="cuda") + (self.time_duration[1] - self.time_duration[0]) / 5
             scales_t = torch.log(torch.sqrt(dist_t))
             if self.rot_4d:
@@ -398,7 +422,7 @@ class GaussianModel:
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
             {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
-        if self.gaussian_dim == 4: # TODO: tune time_lr_scale
+        if self.gaussian_dim == 4:
             if training_args.position_t_lr_init < 0:
                 training_args.position_t_lr_init = training_args.position_lr_init
             self.t_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -544,7 +568,6 @@ class GaussianModel:
         selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
-        # print(f"num_to_densify_pos: {torch.where(padded_grad >= grad_threshold, True, False).sum()}, num_to_split_pos: {selected_pts_mask.sum()}")
         
         new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
         new_rotation = self._rotation[selected_pts_mask].repeat(N,1)
@@ -588,7 +611,6 @@ class GaussianModel:
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
-        # print(f"num_to_densify_pos: {torch.where(grads >= grad_threshold, True, False).sum()}, num_to_clone_pos: {selected_pts_mask.sum()}")
         
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
@@ -647,20 +669,38 @@ class GaussianModel:
             self.t_gradient_accum[update_filter] += avg_t_grad[update_filter]
 
 
-
-    def gradient_sampling(self, tau_GS=0.2, view_grad=None, t_grad=None, args=None): 
+    def gradient_sampling(self, keep_ratio=0.3, view_grad=None, t_grad=None, args=None):
         view_grad=  np.load(os.path.join(args.grad,'view_grad.npy'))
         t_grad =  np.load(os.path.join(args.grad,'t_grad.npy'))
         view_grad = torch.from_numpy(view_grad).to("cuda")
         t_grad = torch.from_numpy(t_grad).to("cuda")
 
-        view_grad_norm = (view_grad - view_grad.min()) / (view_grad.max() - view_grad.min() + 1e-8)
-        t_grad_norm = (t_grad - t_grad.min()) / (t_grad.max() - t_grad.min() + 1e-8)
+        clip_pct = getattr(args, "clip_norm_pct", 0.0)
+        if clip_pct and clip_pct > 0:
+            print(f"Gradient Sampling: using percentile-clip [{clip_pct}%, {100-clip_pct}%] normalization (outlier-robust)")
+            def clip_norm(x, pct):
+                lo, hi = torch.quantile(x, pct / 100.0), torch.quantile(x, 1.0 - pct / 100.0)
+                xc = torch.clamp(x, lo, hi)
+                return (xc - xc.min()) / (xc.max() - xc.min() + 1e-8)
+            view_grad_norm = clip_norm(view_grad, clip_pct)
+            t_grad_norm = clip_norm(t_grad, clip_pct)
+        else:
+            view_grad_norm = (view_grad - view_grad.min()) / (view_grad.max() - view_grad.min() + 1e-8)
+            t_grad_norm = (t_grad - t_grad.min()) / (t_grad.max() - t_grad.min() + 1e-8)
 
+        # Rank normalization is always applied to the dynamic score.
+        print("Gradient Sampling: overriding DYNAMIC score (t_grad) with rank normalization (outlier-immune)")
+        t_grad_norm = rank_norm(t_grad)
+        print(f"[RANK_NORM_CHECK] applied=True t_grad_norm mean={t_grad_norm.mean().item():.4f} "
+              f"min={t_grad_norm.min().item():.4f} max={t_grad_norm.max().item():.4f} n={t_grad_norm.numel()}", flush=True)
+
+        if getattr(args, "static_only", False):
+            raise ValueError("static_only is not allowed: rank norm would have no effect")
+        print("Gradient Sampling: static x dynamic score (view_grad * t_grad)")
         st_score = view_grad_norm * t_grad_norm
 
         N = st_score.shape[0]
-        K = int(N * tau_GS)
+        K = int(N * keep_ratio)
 
         topk = torch.topk(st_score, K, largest=True)
         keep_indices = topk.indices  
@@ -671,14 +711,20 @@ class GaussianModel:
         self.prune_points(remove_mask)
         return ~remove_mask
 
-    def gradient_pruning(self, view_grad=None, t_grad=None, v_cutoff=0.8, t_cutoff=0.8, args = None, mask=None): 
-        view_grad = torch.from_numpy(view_grad).to("cuda")
-        t_grad = torch.from_numpy(t_grad).to("cuda")
+    def gradient_pruning(self, view_grad=None, t_grad=None, v_cutoff=0.8, t_cutoff=0.8, args = None, mask=None):
+        if not torch.is_tensor(view_grad):
+            view_grad = torch.from_numpy(view_grad).cuda()
+            t_grad = torch.from_numpy(t_grad).cuda()
 
         if mask is not None:
+            if not torch.is_tensor(mask):
+                mask = torch.from_numpy(mask)
+
+            mask = mask.to(view_grad.device)
+
             view_grad = view_grad[mask]
             t_grad = t_grad[mask]
-
+        
         view_threshold = torch.quantile(view_grad, v_cutoff)
         t_threshold =  torch.quantile(t_grad, t_cutoff)
 
@@ -710,10 +756,11 @@ class GaussianModel:
     @torch.no_grad()
     def calc_clusters(self,
         grid_size: float = 0.1,
-        tau_sim: float = -0.1,
+        sim_reg: float = -0.1,
         sim_cutoff: float = 0.7,
         min_cluster_size: int = 2,
-        t_grid_size: float = 0.0
+        t_grid_size: float = 0.0,
+        use_full_sh: bool = False
     ):
 
         print("Merging start (unique, non-subset clusters)")
@@ -741,11 +788,20 @@ class GaussianModel:
         xyz_min = sorted_xyz[st]
         xyz_max = sorted_xyz[ed]
         xyz_range = xyz_max - xyz_min
-        sh_min, sh_max = self._features_dc.min(dim=0).values, self._features_dc.max(dim=0).values
+        if use_full_sh:
+            sh_feature = torch.cat([self._features_dc, self._features_rest], dim=1).flatten(1)
+            sh_num_bands = self._features_dc.shape[1] + self._features_rest.shape[1]
+        else:
+            sh_feature = self._features_dc.flatten(1)
+            sh_num_bands = self._features_dc.shape[1]
+        sh_min, sh_max = sh_feature.min(dim=0).values, sh_feature.max(dim=0).values
         sh_range = sh_max - sh_min
 
         cluster_sets = []  
 
+        reg_N = 0
+        cut_N = 0
+        cut_avg = 0.0
         for idx_list in tqdm(cell_map.values()):
             if len(idx_list) < 2:
                 continue
@@ -756,13 +812,13 @@ class GaussianModel:
                 continue
 
             xyz = self._xyz[idxs]
-            sh  = self._features_dc[idxs]
+            sh  = sh_feature[idxs]
 
             xyz_n = (xyz - xyz_min) / (xyz_range + 1e-6)
             sh_n  = (sh  - sh_min) / (sh_range + 1e-6)
 
             pos_d2 = ((xyz_n[:, None, :] - xyz_n[None, :, :]) ** 2).sum(-1)  # [m,m]
-            sh_d2  = ((sh_n[:,  None, :] - sh_n[ None, :, :]) ** 2).sum(-1).squeeze(-1)  # [m,m]
+            sh_d2  = ((sh_n[:,  None, :] - sh_n[ None, :, :]) ** 2).sum(-1).squeeze(-1) / sh_num_bands  # [m,m], normalized per SH band so DC-only and full-SH are on the same scale
             sims   = (-pos_d2) - 4.0 * sh_d2
 
             sims.fill_diagonal_(float("-inf"))
@@ -773,9 +829,14 @@ class GaussianModel:
             if valid.numel() == 0:
                 continue
             try:
-                thr = max(tau_sim, torch.quantile(valid, sim_cutoff).item())
+                thr = max(sim_reg, torch.quantile(valid, sim_cutoff).item())
             except:
-                thr = tau_sim
+                thr = sim_reg
+            if thr == sim_reg:
+                reg_N += 1
+            else:
+                cut_avg += thr
+                cut_N += 1
 
             for i in range(m):
                 nbr = sims[i] >= thr
@@ -828,8 +889,10 @@ class GaussianModel:
         counts = list(self._clusters_per_cell.values()) 
         avg_per_cell = (sum(counts) / max(num_cells_with_clusters, 1)) if counts else 0.0
         print(f"clusters ready: {len(self.total_groups)} groups | cells with clusters: {num_cells_with_clusters} | avg/occupied cell: {avg_per_cell:.2f} | unclustered: {self._num_nonclustered}/{N} ({(self._num_nonclustered/max(N,1)):.1%})")
+        return f"clusters ready: {len(self.total_groups)} groups | cells with clusters: {num_cells_with_clusters} | avg/occupied cell: {avg_per_cell:.2f} | unclustered: {self._num_nonclustered}/{N} ({(self._num_nonclustered/max(N,1)):.1%})", reg_N, cut_N, cut_avg / max(cut_N, 1)
 
-    def set_alpha_groups(self, alpha_lr=0.01):
+    def set_alpha_groups(self, alpha_lr: float = 0.01, rep_policy: str = "argmax",
+                     use_t_weight: bool = False, use_opacity_weight: bool = False, use_scale_t_weight: bool = False):
         if not hasattr(self, "total_groups") or len(self.total_groups) == 0:
             raise ValueError("total_groups is empty. Run calc_clusters() first.")
         device = self._xyz.device
@@ -840,32 +903,49 @@ class GaussianModel:
             raise ValueError("No members in clusters.")
 
         # save ragged state
-        self._merge_members = members
+        self._merge_members   = members
         self._merge_group_ids = group_ids
-        self._merge_G = G
-        self._merge_starts = starts
-        self._merge_counts = counts
+        self._merge_G         = G
+        self._merge_starts    = starts
+        self._merge_counts    = counts
 
         # learnable logits
         self.xyz_w_logits  = torch.nn.Parameter(torch.zeros(M, device=device))
         self.dc_w_logits   = torch.nn.Parameter(torch.zeros(M, device=device))
         self.rest_w_logits = torch.nn.Parameter(torch.zeros(M, device=device))
 
+        self.use_t_weight = use_t_weight
+        self.use_opacity_weight = use_opacity_weight
+        self.use_scale_t_weight = use_scale_t_weight
+        if use_t_weight:
+            self.t_w_logits = torch.nn.Parameter(torch.zeros(M, device=device))
+        if use_opacity_weight:
+            self.opacity_w_logits = torch.nn.Parameter(torch.zeros(M, device=device))
 
         self.optimizer.add_param_group({'params': [self.xyz_w_logits],  'lr': alpha_lr, 'name': 'xyz_w_logits'})
         self.optimizer.add_param_group({'params': [self.dc_w_logits],   'lr': alpha_lr, 'name': 'dc_w_logits'})
         self.optimizer.add_param_group({'params': [self.rest_w_logits], 'lr': alpha_lr, 'name': 'rest_w_logits'})
+        if use_t_weight:
+            self.optimizer.add_param_group({'params': [self.t_w_logits], 'lr': alpha_lr, 'name': 't_w_logits'})
+        if use_opacity_weight:
+            self.optimizer.add_param_group({'params': [self.opacity_w_logits], 'lr': alpha_lr, 'name': 'opacity_w_logits'})
 
         self.training_alpha = True
+        self.merge_mode = "groups"
 
-        # Set representatives
-        with torch.no_grad():
-            raw = torch.sigmoid(self.xyz_w_logits) + 1e-12
-            denom = _segment_sum(raw, group_ids, G) + 1e-12
-            w_xyz0 = raw / denom[group_ids]
-        self._merge_reps_fixed = representatives_by_argmax(members, group_ids, G, w_xyz0)
+        # choose stable reps once per training window
+        if rep_policy == "first":
+            self._merge_reps_fixed = members[starts]
+        elif rep_policy == "argmax":    # default
+            with torch.no_grad():
+                raw = torch.sigmoid(self.xyz_w_logits) + 1e-12  # 0.5 everywhere
+                denom = _segment_sum(raw, group_ids, G) + 1e-12
+                w_xyz0 = raw / denom[group_ids]
+            self._merge_reps_fixed = representatives_by_argmax(members, group_ids, G, w_xyz0)
+        else:
+            raise ValueError("rep_policy must be 'first' or 'argmax'")
 
-    def alpha_pruning_groups(self):
+    def alpha_pruning_groups(self, merge_optimizer_state: bool = False, rep_policy: str = 'argmax'):
         if not hasattr(self, '_merge_members'):
             raise RuntimeError('No cluster state. Call set_alpha_groups() first.')
 
@@ -877,9 +957,9 @@ class GaussianModel:
 
         reps = getattr(self, '_merge_reps_fixed', None)
         if reps is None:
-            reps = self.representatives()
+            reps = self.representatives(policy=rep_policy)
 
-        def norm_weights(logits: torch.Tensor):
+        def norm_weights(logits: torch.Tensor) -> torch.Tensor:
             raw = torch.sigmoid(logits) + 1e-12
             denom = _segment_sum(raw, group_ids, G) + 1e-12
             return raw / denom[group_ids]
@@ -924,6 +1004,7 @@ class GaussianModel:
         self.prune_points(remove)
 
         self.training_alpha = False
+        self.merge_mode = None
 
 
     def construct_net(self, train=True):
@@ -988,7 +1069,8 @@ class GaussianModel:
 
             if not hasattr(self, 'optimizer') or self.optimizer is None:
                 raise RuntimeError("Optimizer must be initialized before calling set_alpha().")
-            feature_lr = 0.0025
+            feature_lr = getattr(self, 'net_feature_lr', 0.0) or 0.0025
+            print(f"[CONSTRUCT NET] feature lr (f_static/f_view): {feature_lr}")
 
             self.optimizer.add_param_group({
                 'params': [self._features_static],
@@ -1012,7 +1094,9 @@ class GaussianModel:
             for params in self.mlp_opacity.parameters():
                 mlp_params.append(params)
                 
-            self.optimizer_net = torch.optim.Adam(mlp_params, lr=0.005, eps=1e-15) # TODO
+            net_lr = getattr(self, 'net_lr', 0.0) or 0.005
+            print(f"[CONSTRUCT NET] net lr: {net_lr}")
+            self.optimizer_net = torch.optim.Adam(mlp_params, lr=net_lr, eps=1e-15)
             self.scheduler_net = torch.optim.lr_scheduler.ChainedScheduler(
             [
                 torch.optim.lr_scheduler.LinearLR(
@@ -1252,7 +1336,6 @@ class GaussianModel:
                 cluster_centers = save_dict['rotation_r_code'][i]
                 rotation_r.append(torch.tensor(cluster_centers[labels]).cuda())
             self._rotation_r = torch.cat(rotation_r, dim=-1).float()
-
 
 
             if not hasattr(self, "mlp_cont"):

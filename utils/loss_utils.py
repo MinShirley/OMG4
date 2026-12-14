@@ -66,6 +66,4 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
 ms_ssim = MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0)
 
 def msssim(rgb, gts):
-    # assert (rgb.max() <= 1.05 and rgb.min() >= -0.05)
-    # assert (gts.max() <= 1.05 and gts.min() >= -0.05)
     return ms_ssim(rgb, gts).item()

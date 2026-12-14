@@ -13,8 +13,7 @@ import os
 import sys
 from PIL import Image
 from typing import NamedTuple
-from scene.colmap_loader import read_extrinsics_text, read_intrinsics_text, qvec2rotmat, \
-    read_extrinsics_binary, read_intrinsics_binary, read_points3D_binary, read_points3D_text
+from scene.colmap_loader import read_extrinsics_text, read_intrinsics_text, qvec2rotmat
 from utils.graphics_utils import getWorld2View2, focal2fov, fov2focal
 import numpy as np
 import json
@@ -24,7 +23,6 @@ from utils.sh_utils import SH2RGB
 from scene.gaussian_model import BasicPointCloud
 from tqdm import tqdm
 import torch
-from utils.general_utils import fps
 from multiprocessing.pool import ThreadPool
 import imagesize
 
@@ -76,45 +74,6 @@ def getNerfppNorm(cam_info):
 
     return {"translate": translate, "radius": radius}
 
-def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
-    cam_infos = []
-    for idx, key in enumerate(cam_extrinsics):
-        sys.stdout.write('\r')
-        # the exact output you're looking for:
-        sys.stdout.write("Reading camera {}/{}".format(idx+1, len(cam_extrinsics)))
-        sys.stdout.flush()
-
-        extr = cam_extrinsics[key]
-        intr = cam_intrinsics[extr.camera_id]
-        height = intr.height
-        width = intr.width
-
-        uid = intr.id
-        R = np.transpose(qvec2rotmat(extr.qvec))
-        T = np.array(extr.tvec)
-
-        if intr.model=="SIMPLE_PINHOLE":
-            focal_length_x = intr.params[0]
-            FovY = focal2fov(focal_length_x, height)
-            FovX = focal2fov(focal_length_x, width)
-        elif intr.model=="PINHOLE":
-            focal_length_x = intr.params[0]
-            focal_length_y = intr.params[1]
-            FovY = focal2fov(focal_length_y, height)
-            FovX = focal2fov(focal_length_x, width)
-        else:
-            assert False, "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
-
-        image_path = os.path.join(images_folder, os.path.basename(extr.name))
-        image_name = os.path.basename(image_path).split(".")[0]
-        image = Image.open(image_path)
-
-        cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
-                              image_path=image_path, image_name=image_name, width=width, height=height)
-        cam_infos.append(cam_info)
-    sys.stdout.write('\n')
-    return cam_infos
-
 def fetchPly(path):
     plydata = PlyData.read(path)
     vertices = plydata['vertex']
@@ -146,68 +105,6 @@ def storePly(path, xyz, rgb):
     vertex_element = PlyElement.describe(elements, 'vertex')
     ply_data = PlyData([vertex_element])
     ply_data.write(path)
-
-def readColmapSceneInfo(path, images, eval, llffhold=8, num_pts_ratio=1.0):
-    try:
-        cameras_extrinsic_file = os.path.join(path, "sparse/0", "images.bin")
-        cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.bin")
-        cam_extrinsics = read_extrinsics_binary(cameras_extrinsic_file)
-        cam_intrinsics = read_intrinsics_binary(cameras_intrinsic_file)
-    except:
-        cameras_extrinsic_file = os.path.join(path, "sparse/0", "images.txt")
-        cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.txt")
-        cam_extrinsics = read_extrinsics_text(cameras_extrinsic_file)
-        cam_intrinsics = read_intrinsics_text(cameras_intrinsic_file)
-
-    reading_dir = "images" if images == None else images
-    cam_infos_unsorted = readColmapCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir))
-    cam_infos = sorted(cam_infos_unsorted.copy(), key = lambda x : x.image_name)
-
-    if eval:
-        train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]
-        test_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold == 0]
-    else:
-        train_cam_infos = cam_infos
-        test_cam_infos = []
-
-    nerf_normalization = getNerfppNorm(train_cam_infos)
-
-    ply_path = os.path.join(path, "sparse/0/points3D.ply")
-    bin_path = os.path.join(path, "sparse/0/points3D.bin")
-    txt_path = os.path.join(path, "sparse/0/points3D.txt")
-    if not os.path.exists(ply_path):
-        print("Converting point3d.bin to .ply, will happen only the first time you open the scene.")
-        try:
-            xyz, rgb, _ = read_points3D_binary(bin_path)
-        except:
-            xyz, rgb, _ = read_points3D_text(txt_path)
-        storePly(ply_path, xyz, rgb)
-    try:
-        pcd = fetchPly(ply_path)
-    except:
-        pcd = None
-    if num_pts_ratio > 1.001:
-        num_pts = int((num_pts_ratio - 1) * pcd.points.shape[0])
-        mean_xyz = pcd.points.mean(axis=0)
-        min_rand_xyz = mean_xyz - np.array([0.5, 0.5, 0.5])
-        max_rand_xyz = mean_xyz + np.array([0.5, 2.0, 0.5])
-        xyz = np.concatenate([pcd.points, 
-                              np.random.random((num_pts, 3)) * (max_rand_xyz - min_rand_xyz) + min_rand_xyz], 
-                              axis=0)
-        colors = np.concatenate([pcd.colors, 
-                              SH2RGB(np.random.random((num_pts, 3)) / 255.0)], 
-                              axis=0)
-        normals = np.concatenate([pcd.normals, 
-                              np.zeros((num_pts, 3))], 
-                              axis=0)
-        pcd = BasicPointCloud(points=xyz, colors=colors, normals=normals)
-
-    scene_info = SceneInfo(point_cloud=pcd,
-                           train_cameras=train_cam_infos,
-                           test_cameras=test_cam_infos,
-                           nerf_normalization=nerf_normalization,
-                           ply_path=ply_path)
-    return scene_info
 
 def readCamerasFromTransforms(path, transformsfile, white_background, extension=".png", time_duration=None, frame_ratio=1, dataloader=False):
     cam_infos = []
@@ -254,9 +151,9 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + bg * (1 - norm_data[:, :, 3:4])
             if norm_data[:, :, 3:4].min() < 1:
                 arr = np.concatenate([arr, norm_data[:, :, 3:4]], axis=2)
-                image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGBA")
+                image = Image.fromarray(np.array(arr*255.0, dtype=np.uint8), "RGBA")
             else:
-                image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGB")
+                image = Image.fromarray(np.array(arr*255.0, dtype=np.uint8), "RGB")
 
             width, height = image.size[0], image.size[1]
         else:
@@ -389,7 +286,110 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png", num_pt
                            ply_path=ply_path)
     return scene_info
 
+
+def readUndistortedCameras(cam_extrinsics, cam_intrinsics, images_folder, time_duration, img_per_vid=300, start_frame=0, suffix="png"):
+    """Read per-view image sequences of a multi-view video dataset (ENeRF-Outdoor).
+
+    Images are expected at <images_folder>/c{view:03d}_f{frame:06d}.png and the
+    returned list holds one list of CameraInfo (one per frame) for each view.
+    """
+    cam_infos = []
+    tbar = tqdm(range(len(cam_extrinsics) * img_per_vid))
+
+    for key in cam_extrinsics:
+        extr = cam_extrinsics[key]
+        intr = cam_intrinsics[extr.camera_id]
+        height = intr.height
+        width = intr.width
+
+        R = np.transpose(qvec2rotmat(extr.qvec))
+        T = np.array(extr.tvec)
+
+        if intr.model in ["SIMPLE_PINHOLE", "SIMPLE_RADIAL"]:
+            focal_length_x = intr.params[0]
+            FovY = focal2fov(focal_length_x, height)
+            FovX = focal2fov(focal_length_x, width)
+        elif intr.model == "PINHOLE":
+            focal_length_x = intr.params[0]
+            focal_length_y = intr.params[1]
+            FovY = focal2fov(focal_length_y, height)
+            FovX = focal2fov(focal_length_x, width)
+        else:
+            assert False, "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
+
+        vid_id = int(os.path.basename(extr.name).split(".png")[0].split("cam")[-1])
+        vid_id = f"{vid_id:03d}"
+
+        def frame_read_fn(img_id, vid_id=vid_id, R=R, T=T, FovY=FovY, FovX=FovX, width=width, height=height):
+            timestamp = (time_duration[1] - time_duration[0]) / img_per_vid * img_id + time_duration[0]
+            uid = int(vid_id) * img_per_vid + img_id
+            image_path = os.path.join(images_folder, f"c{vid_id}_f{img_id + start_frame:06d}.{suffix}")
+            image_name = os.path.basename(image_path).split(".")[0]
+            if os.path.exists(image_path):
+                with Image.open(image_path) as image_load:
+                    image = np.array(image_load)
+            else:
+                image = None
+            tbar.update(1)
+            return CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=image, depth=None,
+                              image_path=image_path, image_name=image_name, width=width, height=height, timestamp=timestamp)
+
+        with ThreadPool() as pool:
+            cam_infos.append(pool.map(frame_read_fn, range(img_per_vid)))
+            pool.close()
+            pool.join()
+    return cam_infos
+
+def readUndistortedSceneInfo(path, images, eval, num_pts=100_000, time_duration=None, img_per_vid=300, start_frame=0, test_view=8):
+    """ENeRF-Outdoor loader. Expects:
+        <path>/dense_manual/{cameras,images}.txt          COLMAP text cameras
+        <path>/undistorted/c{view:03d}_f{frame:06d}.png   undistorted frames
+        <path>/colmap_{start_frame}/dense/points3d.ply    initial point cloud
+    View `test_view` is held out for evaluation.
+    """
+    cam_extrinsics = read_extrinsics_text(os.path.join(path, "dense_manual", "images.txt"))
+    cam_intrinsics = read_intrinsics_text(os.path.join(path, "dense_manual", "cameras.txt"))
+
+    ply_path = os.path.join(path, f"colmap_{start_frame}/dense/points3d.ply")
+    pcd = fetchPly(ply_path)
+
+    if num_pts > 0 and pcd.points.shape[0] > num_pts:
+        mask = np.random.randint(0, pcd.points.shape[0], num_pts)
+        times = pcd.time[mask] if pcd.time is not None else None
+        xyz = pcd.points[mask]
+        rgb = pcd.colors[mask]
+        normals = pcd.normals[mask]
+        if times is not None:
+            time_mask = (times[:, 0] < time_duration[1]) & (times[:, 0] > time_duration[0])
+            xyz = xyz[time_mask]
+            rgb = rgb[time_mask]
+            normals = normals[time_mask]
+            times = times[time_mask]
+        pcd = BasicPointCloud(points=xyz, colors=rgb, normals=normals, time=times)
+
+    cam_infos_per_view = readUndistortedCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics,
+                                                images_folder=os.path.join(path, "undistorted"),
+                                                time_duration=time_duration, img_per_vid=img_per_vid, start_frame=start_frame)
+
+    train_cam_infos = []
+    test_cam_infos = []
+    for view in cam_infos_per_view:
+        if eval and f"c{test_view:03d}" in view[0].image_name:
+            test_cam_infos.extend(view)
+        else:
+            train_cam_infos.extend(view)
+    print(f"Train cameras: {len(train_cam_infos)}, Test cameras: {len(test_cam_infos)}")
+
+    nerf_normalization = getNerfppNorm(train_cam_infos)
+
+    scene_info = SceneInfo(point_cloud=pcd,
+                           train_cameras=train_cam_infos,
+                           test_cameras=test_cam_infos,
+                           nerf_normalization=nerf_normalization,
+                           ply_path=ply_path)
+    return scene_info
+
 sceneLoadTypeCallbacks = {
-    "Colmap": readColmapSceneInfo,
-    "Blender" : readNerfSyntheticInfo
+    "Blender": readNerfSyntheticInfo,
+    "Undistort": readUndistortedSceneInfo,
 }

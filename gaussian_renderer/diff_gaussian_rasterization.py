@@ -12,7 +12,6 @@
 from typing import NamedTuple
 import torch.nn as nn
 import torch
-# from . import _C
 import os
 from torch.utils.cpp_extension import load
 parent_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "diff-gaussian-rasterization")
@@ -113,20 +112,9 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.prefiltered,
             raster_settings.debug,
         )
-        # import pickle
-        # f = open("/hdd/lms20031/pruning/tmp.pkl", "rb")
-        # good_args = pickle.load(f)  # pickle.dump(dict, F)
 
-        # for i in range(len(good_args)):
         #     # try:
-        #     #     print(i, (good_args[i] == args[i]).all())
         #     # except:
-        #     #     print(i, (good_args[i] == args[i]))
-        #     try:
-        #         print(i, (good_args[i].dtype == args[i].dtype))
-        #     except:
-        #         print(i, (type(good_args[i]) == type(args[i])))
-
 
 
         # Invoke C++/CUDA rasterizer
@@ -142,7 +130,6 @@ class _RasterizeGaussians(torch.autograd.Function):
         else:
             num_rendered, color, flow, depth, T, accum_weights_ptr, accum_weights_count, accum_max_count, \
             radii, geomBuffer, binningBuffer, imgBuffer, covs_com, out_means3D = _C.rasterize_gaussians(*args)
-        # import pdb; pdb.set_trace()
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
@@ -215,7 +202,6 @@ class _RasterizeGaussians(torch.autograd.Function):
              (grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, 
                 grad_flows, grad_ts, grad_scales, grad_scales_t, 
                 grad_rotations, grad_rotations_r) = _C.rasterize_gaussians_backward(*args)
-        #import pdb; pdb.set_trace()
         grads = (
             grad_means3D,
             grad_means2D,

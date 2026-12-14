@@ -41,30 +41,68 @@ from PIL import Image
 from compute_gradient import calc_gradient
 from utils.compress_utils import save_comp
 
-
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, debug_from,
-             gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size):
-    
+             gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size, out_path = None, start_frame=0, GS=1.0, GP=1.0, beta=0):
     if dataset.frame_ratio > 1:
         time_duration = [time_duration[0] / dataset.frame_ratio,  time_duration[1] / dataset.frame_ratio]
+    print("beta: ", beta)
     
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, rot_4d=rot_4d, force_sh_3d=force_sh_3d, sh_degree_t=2 if pipe.eval_shfs_4d else 0)
-    scene = Scene(dataset, gaussians, num_pts=num_pts, num_pts_ratio=num_pts_ratio, time_duration=time_duration)
+    # Optional MLP / feature learning rates (0 = defaults 0.005 / 0.0025).
+    gaussians.net_lr = args.net_lr
+    gaussians.net_feature_lr = args.net_feature_lr
+    scene = Scene(dataset, gaussians, num_pts=num_pts, num_pts_ratio=num_pts_ratio, time_duration=time_duration, start_frame=start_frame)
+        
     gaussians.training_setup(opt)
-    
+    if out_path is not None:
+        scene.model_path = out_path
     os.makedirs(scene.model_path, exist_ok=True)
     loss_log_path = os.path.join(scene.model_path, "loss_log.txt")
     loss_log_file = open(loss_log_path, "a")
     
-    tau_sim = opt.tau_sim
+    sim_reg = [abs(float(s))*(-1) for s in opt.sim_reg.split("_")]
     sim_cutoff = opt.sim_cutoff
+    if getattr(args, "merge_full_sh", False) and getattr(args, "merge_full_sh_sim_cutoff", None) is not None:
+        print(f"merge_full_sh: overriding sim_cutoff {sim_cutoff} -> {args.merge_full_sh_sim_cutoff}")
+        sim_cutoff = args.merge_full_sh_sim_cutoff
     grid_size = opt.grid_size
+    reg_idx = 0
+    grid_idx = 0
 
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
+
+        try:
+            (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
+        except:
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            (model_params, first_iter) = torch.load(checkpoint, map_location ='cpu', weights_only=False)
+            model_params_cuda = []
+            for param in model_params:
+                try:
+                    new_param = param.detach().clone().cuda().requires_grad_(param.requires_grad)
+                    model_params_cuda.append(new_param)
+                except:
+                    print("int", param)
+                    model_params_cuda.append(param)
+                try:
+                    print(model_params_cuda[-1].device)
+                    print(model_params_cuda[-1].shape)
+                except:
+                    pass
+
+            model_params_cuda = tuple(model_params_cuda)
+            model_params = model_params_cuda
         gaussians.restore(model_params, opt)
+        print("load successfully", checkpoint)
+
 
     first_iter = 30000
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -74,25 +112,54 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     os.makedirs(os.path.join(dataset.model_path, "test"), exist_ok=True)
 
     num_merge = opt.num_merge
+    merge_skip_ops = getattr(args, "merge_skip_ops", False)
 
     compression_start = 30000   # After 4DGS training
     grad_pruning_iter = compression_start + opt.grad_pruning_iter
     first_merge_iter = grad_pruning_iter + opt.grad_pruning_opt_iter
-    svq3d_iter = first_merge_iter + opt.merge_opt_iter * num_merge + opt.net_opt_iter
+    svq3d_iter = first_merge_iter + opt.merge_opt_iter * num_merge + opt.net_opt_iter + beta
     svq4d_iter = svq3d_iter + opt.svq3d_opt_iter
     encode_iter = svq4d_iter + opt.svq4d_opt_iter
     final_iteration = encode_iter
     testing_iterations.append(final_iteration)
 
-    try:
-        view_grad = np.load(os.path.join(args.grad, 'view_grad.npy'))
-        t_grad = np.load(os.path.join(args.grad, 't_grad.npy'))
-    except:
-        print("Error: please calculate gradient first")
+    if num_merge == 0 and encode_iter < opt.iterations:
+        # no-merge ablation: skipping merge_opt_iter*num_merge shortens the schedule, so stop
+        # the loop right after compression instead of wasting iterations fine-tuning
+        # an already-saved (and never re-saved) comp.xz.
+        print(f"num_merge=0: trimming opt.iterations {opt.iterations} -> {encode_iter} (no post-encode tail)")
+        opt.iterations = encode_iter
+
+    if args.grad:
+        view_grad = np.load(os.path.join(args.grad,'view_grad.npy'))
+        t_grad =  np.load(os.path.join(args.grad,'t_grad.npy'))
+    else: 
+        with torch.no_grad():
+            view_grad, t_grad = calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, background)
 
     #gradient sampling
-    mask = gaussians.gradient_sampling(opt.tau_GS, view_grad, t_grad, args)
+    if GS != 1.0:
+        opt.keep_ratio=GS
+        print("SET GS: ", GS)
+    # Ablation flags (all off = full pipeline).
+    if getattr(args, "abl_skip_gs", False):
+        print("[ABLATION] Gaussian Sampling skipped (abl_skip_gs)")
+        mask = None
+    else:
+        mask = gaussians.gradient_sampling(opt.keep_ratio, view_grad, t_grad, args)
+        print("Gaussian Sampling")
     torch.cuda.empty_cache() 
+    gp_done = False
+    if getattr(args, "abl_gsgp_simul", False):
+        # GS+GP simultaneous variant: prune right after sampling, no intermediate optimization
+        if GP != 1.0:
+            opt.v_cutoff = GP
+            opt.t_cutoff = GP
+        print(f"[ABLATION] GS+GP simultaneous: Gaussian Pruning right after sampling (cutoff {opt.v_cutoff}/{opt.t_cutoff})")
+        gaussians.gradient_pruning(view_grad, t_grad, opt.v_cutoff, opt.t_cutoff, args, mask)
+        print("after GP: ", gaussians._xyz.shape[0])
+        gp_done = True
+        torch.cuda.empty_cache()
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
@@ -119,7 +186,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     training_dataloader = DataLoader(training_dataset, batch_size=batch_size, shuffle=True, num_workers=12 if dataset.dataloader else 0, collate_fn=lambda x: x, drop_last=True)
      
     iteration = first_iter
-    lpips_model = lpips.LPIPS(net='alex')   # vgg for Bartender
+    lpips_model = lpips.LPIPS(net='vgg')   # vgg for Bartender
     lpips_model.eval()                   
     lpips_model.requires_grad_(False)  
     lpips_model = lpips_model.to("cuda")
@@ -227,29 +294,81 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     progress_bar.close()
 
                 #gradient pruning
-                if iteration == grad_pruning_iter:
-                    gaussians.gradient_pruning(view_grad, t_grad, opt.tau_GP, opt.tau_GP, args, mask)
-                    torch.cuda.empty_cache() 
+                if iteration == grad_pruning_iter and (gp_done or getattr(args, "abl_skip_gp", False)):
+                    print(f"[ABLATION] Gaussian Pruning at {iteration} skipped (gp_done={gp_done}, abl_skip_gp={getattr(args, 'abl_skip_gp', False)}); N={gaussians._xyz.shape[0]}")
+                elif iteration == grad_pruning_iter:
+                    print("Gaussian Pruning")
+                    if GP != 1.0:
+                        opt.v_cutoff=GP
+                        opt.t_cutoff=GP
+                        print("SET GS: ", GP)
+                    if getattr(args, "recompute_grad_before_gp", False):
+                        print("Recomputing gradient post-sampling/fine-tune, before Gaussian Pruning")
+                        with torch.enable_grad():
+                            view_grad, t_grad = calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, background)
+                        gaussians.optimizer.zero_grad(set_to_none=True)
+                        mask = None  # recomputed grad already matches current (post-sampling) gaussian count
+                    gaussians.gradient_pruning(view_grad, t_grad, opt.v_cutoff, opt.t_cutoff, args, mask)
+                    print("after GP: ", gaussians._xyz.shape[0])
+                    torch.cuda.empty_cache()
 
                 #gaussian merging
                 if iteration == first_merge_iter:
-                    gaussians.calc_clusters(grid_size=grid_size, tau_sim=tau_sim, sim_cutoff=sim_cutoff, t_grid_size=opt.t_grid_size)
-                    if opt.grid_exp_ratio:
-                        grid_size *= opt.grid_exp_ratio
-                    gaussians.set_alpha_groups()
+                    if merge_skip_ops:
+                        # schedule-matched ablation: keep the same iteration budget as the merge
+                        # run (num_merge stays at its configured value), but perform no clustering/
+                        # alpha-group setup at all -- those iterations just continue normal image-loss
+                        # training and construct_net() fires later, once the reserved rounds are consumed.
+                        print(f"merge_skip_ops: keeping merge schedule (num_merge={num_merge}) but skipping the merge operation itself")
+                        loss_log_file.write(f"merge_skip_ops: merge operation skipped, schedule unchanged (num_merge={num_merge})\n")
+                    elif num_merge == 0:
+                        # no-merge ablation: skip Gaussian Merging entirely and go straight to network training
+                        print("num_merge=0: skipping Gaussian Merging, constructing network directly")
+                        loss_log_file.write("num_merge=0: skipping Gaussian Merging\n")
+                        gaussians.construct_net()
+                        loss_log_file.write("Start training network.\n")
+                        print("start training network")
+                    else:
+                        print("Gaussian Merging")
+                        msg, reg_N, cut_N, cut_avg = gaussians.calc_clusters(grid_size=float(grid_size[grid_idx]), sim_reg=float(sim_reg[reg_idx]), sim_cutoff=sim_cutoff, t_grid_size=opt.t_grid_size, use_full_sh=getattr(args, "merge_full_sh", False))
+                        loss_log_file.write(f"{msg}\n")
+                        print(msg)
+                        loss_log_file.write(f"Pair: {opt.sim_reg}: {reg_N}, {cut_avg:.4f}: {cut_N}\n")
+                        gaussians.set_alpha_groups()
+
+                        if len(grid_size) > 1:
+                            grid_idx += 1
+                        if len(sim_reg) > 1:
+                            reg_idx += 1
 
                 if num_merge and iteration % 1000 == 0 and iteration > first_merge_iter:
-                    print(iteration,"Pruning merged Gaussians using learned alpha...")
                     num_merge -= 1
-                    gaussians.training_alpha = False
-                    N = gaussians.get_xyz.shape[0]
-                    gaussians.alpha_pruning_groups()
-                    loss_log_file.write(f"Merge done. {N} ->  {gaussians._xyz.shape[0]}\n")
-                    print(f"Merge done. {N} ->  {gaussians._xyz.shape[0]}\n")
+                    if merge_skip_ops:
+                        print(f"merge_skip_ops: round consumed (no-op), Gaussians unchanged: {gaussians.get_xyz.shape[0]}")
+                        loss_log_file.write(f"merge_skip_ops: round consumed (no-op), N={gaussians.get_xyz.shape[0]}\n")
+                    else:
+                        print(iteration,"Pruning merged Gaussians using learned alpha...")
+                        gaussians.training_alpha = False
+                        N = gaussians.get_xyz.shape[0]
+                        gaussians.alpha_pruning_groups()
+                        loss_log_file.write(f"Merge done. {N} ->  {gaussians._xyz.shape[0]}\n")
+                        print(f"Merge done. {N} ->  {gaussians._xyz.shape[0]}\n")
                     if num_merge:   # should prepare for next merge
-                        gaussians.calc_clusters(grid_size=grid_size, tau_sim=tau_sim, sim_cutoff=sim_cutoff, t_grid_size=opt.t_grid_size)
-                        gaussians.set_alpha_groups()
-                    
+                        if merge_skip_ops:
+                            print(f"merge_skip_ops: skipping calc_clusters for next round ({num_merge} remaining)")
+                        else:
+                            msg, reg_N, cut_N, cut_avg = gaussians.calc_clusters(grid_size=float(grid_size[grid_idx]), sim_reg=float(sim_reg[reg_idx]), sim_cutoff=sim_cutoff, t_grid_size=opt.t_grid_size, use_full_sh=getattr(args, "merge_full_sh", False))
+                            loss_log_file.write(f"USE sim_reg{float(sim_reg[reg_idx])}, sim_cut{sim_cutoff}, gsize{float(grid_size[grid_idx])}, t_grid{opt.t_grid_size},\n")
+                            loss_log_file.write(f"{msg}\n")
+                            print(msg)
+                            loss_log_file.write(f"Pair: {opt.sim_reg}: {reg_N}, {cut_avg:.4f}: {cut_N}\n")
+                            print(f"Pair: {opt.sim_reg}: {reg_N}, {cut_avg:.4f}: {cut_N}\n")
+                            gaussians.set_alpha_groups()
+
+                        if len(grid_size) > 1:
+                            grid_idx += 1
+                        if len(sim_reg) > 1:
+                            reg_idx += 1
                     else:   # merging is done, construct net
                         print("start training network")
                         loss_log_file.write(f"Start training network.\n")
@@ -257,10 +376,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 #3d svq
                 if iteration == svq3d_iter:
+                    print("3D svq")
                     loss_log_file.write(f"3D svq start\n.")
                     gaussians.apply_svq_3d(args)
+                    if getattr(args, "abl_svq_simul", False):
+                        # simultaneous 3D/4D SVQ variant: 4D SVQ at the same iteration as 3D
+                        print("[ABLATION] simultaneous SVQ: 4D svq together with 3D svq")
+                        loss_log_file.write(f"4D svq start (simultaneous with 3D)\n.")
+                        gaussians.apply_svq_4d(args)
                 #4d svq
-                if iteration == svq4d_iter:
+                if iteration == svq4d_iter and getattr(args, "abl_svq_simul", False):
+                    print("[ABLATION] simultaneous SVQ: 4D svq already applied at svq3d_iter")
+                elif iteration == svq4d_iter:
+                    print("4D svq")
                     loss_log_file.write(f"4D svq start\n.")
                     gaussians.apply_svq_4d(args)
 
@@ -269,12 +397,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     save_dict = gaussians.encode()     
                     save_comp(scene.model_path + "/comp.xz", save_dict)
                     
-                    actual_storage = os.path.getsize(scene.model_path + "/comp.xz") / 1024 / 1024   # header is included (Not 100% actual storage).
+                    actual_storage = os.path.getsize(scene.model_path + "/comp.xz") / 1024 / 1024
                     gaussians.decode(save_dict, decompress=True)
 
 
                 # Log and save
-                test_psnr = training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), loss_dict, lpips_model, loss_log_file, actual_storage)
+                test_psnr = training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), loss_dict, lpips_model, loss_log_file, actual_storage, getattr(args, "save_renders", False))
                 if (iteration in saving_iterations):
                     print("\n[ITER {}] Saving Gaussians".format(iteration))
                     scene.save(iteration)
@@ -352,7 +480,7 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, loss_dict=None, lpips_model=None, log_file=None, actual_storage=0.0):
+def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, loss_dict=None, lpips_model=None, log_file=None, actual_storage=0.0, save_renders=False):
     if tb_writer:
         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/ssim_loss', Ll1.item(), iteration)
@@ -403,18 +531,16 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                         grid = [gt_image, image, alpha, depth]
                         grid = make_grid(grid, nrow=2)
                         tb_writer.add_images(config['name'] + "_view_{}/gt_vs_render".format(viewpoint.image_name), grid[None], global_step=iteration)
-                            
+                    
+
                     l1_test += l1_loss(image, gt_image).mean().double()
                     psnr_test += psnr(image, gt_image).mean().double()
 
                     lpips_test += lpips_model(image[None], gt_image[None]).squeeze().item()
 
-                    if idx < 5:
-                        try:
-                            imageio.imwrite(os.path.join(scene.model_path, config['name'], "render_{:05d}_{}.png".format(iteration, viewpoint.image_name)), (image.permute(1,2,0).cpu().numpy() * 255).astype(np.uint8))
-                        except:
-                            pass
-                    
+                    if save_renders:
+                        imageio.imwrite(os.path.join(scene.model_path, config['name'], "render_{:05d}_{}.png".format(iteration, viewpoint.image_name)), (image.permute(1,2,0).cpu().numpy() * 255).astype(np.uint8))
+
 
                     test_log_path = os.path.join(scene.model_path, "test.txt")
                     with open(test_log_path, "a") as test_log_file:
@@ -439,7 +565,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                     log_file.flush()
                     if iteration == testing_iterations[-1]:
                         name = "_".join(scene.model_path.split("/")[-2:])
-                        with open("./res.txt", "a") as f:
+                        with open(os.path.join(os.path.dirname(scene.model_path.rstrip("/")), "res.txt"), "a") as f:
                             num_pts = scene.gaussians.get_xyz.shape[0]
                             f.write("{}: PSNR {:.3f}, SSIM {:.5f}, MS-SSIM {:.5f}, LPIPS {:.5f}, num_pts {}, MB {:.2f}\n".format(name, psnr_test, ssim_test, msssim_test, lpips_test, num_pts, actual_storage))
     torch.cuda.empty_cache()
@@ -477,8 +603,31 @@ if __name__ == "__main__":
     parser.add_argument("--exhaust_test", action="store_true")
     parser.add_argument("--grad", type=str, default = None)
     parser.add_argument("--out_path", type=str, default = None)
-        
+    parser.add_argument("--start_frame", type=int, default=0)
+    parser.add_argument('--GS', type=float, default=1.0)
+    parser.add_argument('--GP', type=float, default=1.0)
+    parser.add_argument('--beta', type=int, default=0)
+    parser.add_argument('--static_only', action='store_true', default=False)
+    parser.add_argument('--recompute_grad_before_gp', action='store_true', default=False)
+    parser.add_argument('--clip_norm_pct', type=float, default=0.0)
+    parser.add_argument('--rank_norm', action='store_true', default=True)  # always on
+    parser.add_argument('--save_renders', action='store_true', default=False)
+    parser.add_argument('--merge_full_sh', action='store_true', default=False)
+    parser.add_argument('--merge_full_sh_sim_cutoff', type=float, default=None)
+    parser.add_argument('--merge_skip_ops', action='store_true', default=False)
+    parser.add_argument('--net_lr', type=float, default=0.0)  # 0 -> 0.005 (original)
+    parser.add_argument('--net_feature_lr', type=float, default=0.0)  # 0 -> 0.0025 (original)
+    # Ablation switches (all off = full pipeline).
+    parser.add_argument('--abl_skip_gs', action='store_true', default=False)  # no Gaussian Sampling
+    parser.add_argument('--abl_skip_gp', action='store_true', default=False)  # no Gaussian Pruning
+    parser.add_argument('--abl_gsgp_simul', action='store_true', default=False)  # GP right after GS (no intermediate opt)
+    parser.add_argument('--abl_svq_simul', action='store_true', default=False)  # 3D and 4D SVQ at the same iteration
+
     args = parser.parse_args(sys.argv[1:])
+    # Rank normalization is always used on the dynamic score.
+    args.rank_norm = True
+    if args.static_only:
+        raise ValueError('--static_only is not allowed: OMG runs must use static x dynamic score with rank norm')
     args.save_iterations.append(args.iterations)
         
     cfg = OmegaConf.load(args.config)
@@ -505,7 +654,7 @@ if __name__ == "__main__":
 
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.start_checkpoint, args.debug_from,
-             args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size)
+             args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size, args.out_path, args.start_frame, args.GS, args.GP, args.beta)
 
     # All done
     print("\nTraining complete.")

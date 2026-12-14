@@ -36,8 +36,9 @@ except ImportError:
 from PIL import Image
 import torchvision.transforms as T
 
+
 def main(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, debug_from,
-             gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size, out_path = None):
+             gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size, out_path = None, use_abs=False):
     if dataset.frame_ratio > 1:
         time_duration = [time_duration[0] / dataset.frame_ratio,  time_duration[1] / dataset.frame_ratio]
     
@@ -48,10 +49,37 @@ def main(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, 
         scene.model_path = out_path
     os.makedirs(scene.model_path, exist_ok=True)
 
-    if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
-        gaussians.restore(model_params, opt)
 
+    if checkpoint:
+
+        try:
+            (model_params, first_iter) = torch.load(checkpoint)
+        except:
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            print("ERROR, USE WALKAROUND")
+            (model_params, first_iter) = torch.load(checkpoint, map_location ='cpu')
+            model_params_cuda = []
+            for param in model_params:
+                try:
+                    new_param = param.detach().clone().cuda().requires_grad_(param.requires_grad)
+                    model_params_cuda.append(new_param)
+                except:
+                    print("int", param)
+                    model_params_cuda.append(param)
+                try:
+                    print(model_params_cuda[-1].device)
+                    print(model_params_cuda[-1].shape)
+                except:
+                    pass
+
+            model_params_cuda = tuple(model_params_cuda)
+            model_params = model_params_cuda
+        gaussians.restore(model_params, opt)
         print("load successfully", checkpoint)
 
 
@@ -62,14 +90,14 @@ def main(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, 
     os.makedirs(os.path.join(dataset.model_path, "test"), exist_ok=True)
 
 
-    calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, background)
+    calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, background, use_abs=use_abs)
 
-def calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, background):
+def calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, background, use_abs=False):
 
     training_dataset = scene.getTrainCameras()
     training_dataloader = DataLoader(training_dataset, batch_size=batch_size, shuffle=True, num_workers=12 if dataset.dataloader else 0, collate_fn=lambda x: x, drop_last=True)
-     
-    
+
+
     N = gaussians._xyz.shape[0]
     train_cameras = scene.train_cameras[1.0]
     timestamps = sorted(set(cam.timestamp for cam in train_cameras))
@@ -78,6 +106,7 @@ def calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, ba
     training_dataset = scene.getTrainCameras()
     viewspace_grad = torch.zeros((N, T), dtype=torch.float32, device='cuda')
     t_grad = torch.zeros((N, T), dtype=torch.float32, device='cuda')
+
 
     for idx in tqdm(range(len(training_dataset)), desc="Computing Gradients"):
         gt_image, viewpoint_cam = training_dataset[idx]
@@ -101,25 +130,30 @@ def calc_gradient(dataset, opt, pipe, scene, gaussians, batch_size, bg_color, ba
         loss.backward()
 
 
-        batch_point_grad = (torch.norm(viewspace_point_tensor.grad[:,:2], dim=-1)) 
+        batch_point_grad = (torch.norm(viewspace_point_tensor.grad[:,:2], dim=-1))
         viewspace_grad[:, index] += batch_point_grad
-        t_grad[:, index]  += gaussians._t.grad.clone().detach().squeeze(1) 
+        if use_abs:
+            t_grad[:, index]  += gaussians._t.grad.clone().detach().squeeze(1).abs()
+            print("use abs")
+        else:
+            t_grad[:, index]  += gaussians._t.grad.clone().detach().squeeze(1)
+        torch.cuda.empty_cache()
 
 
     final_view_grad = viewspace_grad.sum(dim = 1)
     final_t_grad = t_grad.sum(dim = 1)
-    
+
     if torch.is_tensor(final_view_grad):
         final_view_grad = final_view_grad.detach().cpu().numpy()
     if torch.is_tensor(final_t_grad):
         final_t_grad = final_t_grad.detach().cpu().numpy()
-    import pdb; pdb.set_trace()
 
     os.makedirs(os.path.join(scene.model_path, "gradient"), exist_ok=True)
 
     np.save(os.path.join(scene.model_path, "gradient/view_grad.npy"), final_view_grad)
     np.save(os.path.join(scene.model_path, "gradient/t_grad.npy"), final_t_grad)
 
+    return final_view_grad, final_t_grad
 
 
 def setup_seed(seed):
@@ -154,6 +188,7 @@ if __name__ == "__main__":
     parser.add_argument("--exhaust_test", action="store_true")
     parser.add_argument("--grad", type=str, default = None)
     parser.add_argument("--out_path", type=str, default = None)
+    parser.add_argument('--use_abs', action='store_true', default=False)
         
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
@@ -182,7 +217,7 @@ if __name__ == "__main__":
 
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     main(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.start_checkpoint, args.debug_from,
-             args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size, args.out_path)
+             args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size, args.out_path, use_abs=args.use_abs)
 
     # All done
-    print("\nComputing complete.")
+    print("\nTraining complete.")

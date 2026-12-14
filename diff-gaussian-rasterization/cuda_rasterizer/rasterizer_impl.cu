@@ -229,7 +229,6 @@ int CudaRasterizer::Rasterizer::forward(
 	float* out_depth,
 	float* out_T,
 
-	// OMG 추가
 	float* accum_weights_ptr,
 	int* accum_weights_count,
 	float* accum_max_count,

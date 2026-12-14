@@ -16,24 +16,19 @@ from .diff_gaussian_rasterization import GaussianRasterizationSettings, Gaussian
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh, eval_shfs_4d
 
-def _segment_sum(x, group_ids, G):
+def _segment_sum(x: torch.Tensor, group_ids: torch.Tensor, G: int) -> torch.Tensor:
     """Per-group sum via index_add_. x: [M,...] -> out: [G,...]."""
     out = torch.zeros((G,) + x.shape[1:], device=x.device, dtype=x.dtype)
     out.index_add_(0, group_ids, x)
-    return out  # TODO define in utils (also used in gaussian_model.py)
+    return out
 
-def norm_weights(logits, group_ids, G):
-    raw = torch.sigmoid(logits) + 1e-12
-    denom = _segment_sum(raw, group_ids, G) + 1e-12
-    return raw / denom[group_ids]
-
-
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None, pre_opacity=None, pre_shs=None):
     """
     Render the scene. 
     
     Background tensor (bg_color) must be on GPU!
     """
+
  
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
@@ -89,7 +84,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             cov3D_precomp = pc.get_covariance(scaling_modifier)
         if pc.gaussian_dim == 4:
             marginal_t = pc.get_marginal_t(viewpoint_camera.timestamp)
-            # marginal_t = torch.clamp_max(marginal_t, 1.0) # NOTE: 这里乘完会大于1，绝对不行——marginal_t应该用个概率而非概率密度 暂时可以clamp一下，后期用积分 —— 2d 也用的clamp
             opacity = opacity * marginal_t
     else:
         scales = pc.get_scaling
@@ -129,8 +123,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     flow_2d = torch.zeros_like(pc.get_xyz[:,:2])
 
     
-    # AC - network
     if pc.net_enabled == True:
+
         timestamp = viewpoint_camera.timestamp
         time_duration = pc.time_duration
         time_min, time_max = time_duration[0], time_duration[1]
@@ -149,9 +143,11 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         dc = pc.mlp_dc(space_feature).reshape(-1,1,3).float()
         opacity = pc.opacity_activation(pc.mlp_opacity(space_feature).float())                
         shs = torch.cat([dc, shs], dim=1)
- 
+    if pre_opacity is not None:
+        opacity = pre_opacity
+        shs = pre_shs
+     
     
-    # AC - SVQ
     if pc.vq_enabled:
         scales = pc.get_svq_scale
         rotations = pc.get_svq_rotation    
@@ -170,79 +166,191 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
 
         
-    # Merging (temporary merge)
     if pc.training_alpha:
         N = pc._xyz.shape[0]
         remove = torch.zeros(N, dtype=torch.bool, device="cuda")
 
         new_means3D = pc._xyz.clone()
-        new_sh_dc = pc._features_dc.clone()
+        new_sh_dc   = pc._features_dc.clone()
         new_sh_rest = pc._features_rest.clone()
         new_opacity = pc._opacity.clone()        if pc._opacity is not None else None
-        new_scales = pc._scaling.clone()         if pc._scaling is not None else None
-        new_rot = pc._rotation.clone()      if pc._rotation is not None else None
-        new_colors = colors_precomp.clone() if colors_precomp is not None else None
+        new_scales  = pc._scaling.clone()         if pc._scaling is not None else None
+        new_rot     = pc._rotation.clone()      if pc._rotation is not None else None
+        new_colors  = colors_precomp.clone() if colors_precomp is not None else None
         new_scales_t = pc._scaling_t.clone()      if pc._scaling_t is not None else None
-        new_rot_r = pc._rotation_r.clone()   if pc._rotation_r is not None else None
-        new_ts = pc._t.clone()  if pc._t is not None else None
+        new_rot_r    = pc._rotation_r.clone()   if pc._rotation_r is not None else None
+        new_ts       = pc._t.clone()  if pc._t is not None else None
 
-        members = pc._merge_members
-        group_ids = pc._merge_group_ids
-        G = pc._merge_G
-        reps = getattr(pc, "_merge_reps_fixed", None)
+        if pc.merge_mode == "groups":   # cluster
+            members   = pc._merge_members
+            group_ids = pc._merge_group_ids
+            G         = pc._merge_G
+            reps      = getattr(pc, "_merge_reps_fixed", None)
+            if reps is None:
+                reps = pc.representatives(policy="argmax")
 
-        w_xyz  = norm_weights(pc.xyz_w_logits, group_ids, G)
-        w_dc   = norm_weights(pc.dc_w_logits, group_ids, G)
-        w_rest = norm_weights(pc.rest_w_logits, group_ids, G)
+            def norm_weights(logits: torch.Tensor) -> torch.Tensor:
+                raw = torch.sigmoid(logits) + 1e-12
+                denom = _segment_sum(raw, group_ids, G) + 1e-12
+                return raw / denom[group_ids]
 
-        # gather member slices
-        xyz_mem = new_means3D[members] # [M,3]
-        dc_mem  = new_sh_dc[members]
-        rest_mem= new_sh_rest[members]
+            w_xyz  = norm_weights(pc.xyz_w_logits)
+            w_dc   = norm_weights(pc.dc_w_logits)
+            w_rest = norm_weights(pc.rest_w_logits)
 
-        # merge xyz
-        mu_bar = _segment_sum(w_xyz[:, None] * xyz_mem, group_ids, G)  # [G,3]
-        new_means3D[reps] = mu_bar
+            # gather member slices
+            xyz_mem = new_means3D[members]                      # [M,3]
+            dc_mem  = new_sh_dc[members]
+            rest_mem= new_sh_rest[members]
 
-        # merge SH dc/rest (flatten -> segment -> reshape)
-        dc_shape = dc_mem.shape
-        dc_bar = _segment_sum(w_dc[:, None] * dc_mem.reshape(dc_mem.shape[0], -1), group_ids, G).view(G, *dc_shape[1:])
-        new_sh_dc[reps] = dc_bar
+            # merge xyz
+            mu_bar = _segment_sum(w_xyz[:, None] * xyz_mem, group_ids, G)  # [G,3]
+            new_means3D[reps] = mu_bar
 
-        rest_shape = rest_mem.shape
-        rest_bar = _segment_sum(w_rest[:, None] * rest_mem.reshape(rest_mem.shape[0], -1), group_ids, G).view(G, *rest_shape[1:])
-        new_sh_rest[reps] = rest_bar
+            # merge SH dc/rest (flatten -> segment -> reshape)
+            dc_shape = dc_mem.shape
+            dc_bar = _segment_sum(w_dc[:, None] * dc_mem.reshape(dc_mem.shape[0], -1), group_ids, G).view(G, *dc_shape[1:])
+            new_sh_dc[reps] = dc_bar
 
-        remove[members] = True
-        remove[reps] = False
-        keep = ~remove  # unclustered + representatives
+            rest_shape = rest_mem.shape
+            rest_bar = _segment_sum(w_rest[:, None] * rest_mem.reshape(rest_mem.shape[0], -1), group_ids, G).view(G, *rest_shape[1:])
+            new_sh_rest[reps] = rest_bar
 
-        means3D = new_means3D[keep]
-        new_sh_dc   = new_sh_dc[keep]
-        new_sh_rest = new_sh_rest[keep]
+            if pc.use_t_weight:
+                raise NotImplementedError("use_t_weight is not supported with this merge mode")
+            remove[members] = True
+            remove[reps] = False
+            keep = ~remove  # unclustered + representatives
+
+            new_means3D = new_means3D[keep]
+            new_sh_dc   = new_sh_dc[keep]
+            new_sh_rest = new_sh_rest[keep]
+
+        else:   # pairs
+            xyz_weight_tensor =  torch.sigmoid(pc.xyz_weight)  # (num_pairs,)
+            dc_weight_tensor =  torch.sigmoid(pc.dc_weight)
+            rest_weight_tensor =  torch.sigmoid(pc.rest_weight)
+
+
+            weight = xyz_weight_tensor #+ dc_weight_tensor + rest_weight_tensor
+
+            gaussian_mask = weight >= (1 - weight)
+
+            gi = pc.total_pair[0]
+            gj = pc.total_pair[1]
+
+
+            def safe_blend(tensor, src_idx, tgt_idx, alpha):
+                result = tensor.clone()
+                blended = result[src_idx] * alpha + result[tgt_idx] * (1 - alpha)
+                result[src_idx] = blended
+                result[tgt_idx] = blended
+                return result
+
+            gi_idx = gi[gaussian_mask]
+            gj_idx = gj[gaussian_mask]
+
+            xyz_weight_gi = xyz_weight_tensor[gaussian_mask].unsqueeze(1).to("cuda")
+            dc_weight_gi = dc_weight_tensor[gaussian_mask].unsqueeze(1).to("cuda").unsqueeze(2)     
+            rest_weight_gi = rest_weight_tensor[gaussian_mask].unsqueeze(1).to("cuda").unsqueeze(2)     
+
+
+            new_means3D = safe_blend(new_means3D, gi_idx, gj_idx, xyz_weight_gi)
+            new_sh_dc   = safe_blend(new_sh_dc, gi_idx, gj_idx, dc_weight_gi)
+            new_sh_rest = safe_blend(new_sh_rest, gi_idx, gj_idx, rest_weight_gi)
+            if pc.use_t_weight:
+                t_weight_tensor =  torch.sigmoid(pc.t_weight)
+                t_weight_gi = t_weight_tensor[gaussian_mask].unsqueeze(1).to("cuda")
+                new_ts = safe_blend(new_ts, gi_idx, gj_idx, t_weight_gi)
+                if pc.use_scale_t_weight:
+                    new_scales_t = safe_blend(new_scales_t, gi_idx, gj_idx, t_weight_gi)
+            if pc.use_opacity_weight:
+                opacity_weight_tensor =  torch.sigmoid(pc.t_weight)
+                opacity_weight_gi = opacity_weight_tensor[gaussian_mask].unsqueeze(1).to("cuda")
+                new_opacity = safe_blend(new_opacity, gi_idx, gj_idx, opacity_weight_gi)
+
+            remove[gj_idx] = True
+            gi_idx = gi[~gaussian_mask]
+            gj_idx = gj[~gaussian_mask]
+
+
+            xyz_weight_gj = xyz_weight_tensor[~gaussian_mask].unsqueeze(1).to("cuda")
+            dc_weight_gj = dc_weight_tensor[~gaussian_mask].unsqueeze(1).to("cuda").unsqueeze(2)  
+            rest_weight_gj = rest_weight_tensor[~gaussian_mask].unsqueeze(1).to("cuda").unsqueeze(2)  
+
+
+            remove[gi_idx] = True
+            keep = ~remove
+
+            new_means3D = safe_blend(new_means3D, gj_idx, gi_idx, 1-xyz_weight_gj)
+            new_means3D = new_means3D[keep]
+            new_sh_dc   = safe_blend(new_sh_dc, gj_idx, gi_idx, 1-dc_weight_gj)
+            new_sh_dc = new_sh_dc[keep]
+            new_sh_rest = safe_blend(new_sh_rest, gj_idx, gi_idx, 1-rest_weight_gj)
+            new_sh_rest = new_sh_rest[keep]
+
+            if pc.use_t_weight:
+                t_weight_gj = t_weight_tensor[~gaussian_mask].unsqueeze(1).to("cuda")
+                new_ts = safe_blend(new_ts, gj_idx, gi_idx, 1-t_weight_gj)
+                new_ts = new_ts[keep]
+                if pc.use_scale_t_weight:
+                    new_scales_t = safe_blend(new_scales_t, gj_idx, gi_idx, 1-t_weight_gj)
+                    new_scales_t = new_scales_t[keep]
+
+            if pc.use_opacity_weight:
+                opacity_weight_gj = opacity_weight_tensor[~gaussian_mask].unsqueeze(1).to("cuda")
+                new_opacity = safe_blend(new_opacity, gj_idx, gi_idx, 1-opacity_weight_gj)
+                new_opacity = new_opacity[keep]
+
+
         
-        shs = torch.cat((new_sh_dc, new_sh_rest), dim=1)
-
-        if new_opacity is not None:
-            opacity = pc.opacity_activation(new_opacity[keep])
+        if not pc.use_opacity_weight and new_opacity is not None:
+            new_opacity = new_opacity[keep]
         if new_scales is not None:
-            scales = pc.scaling_activation(new_scales[keep])
+            new_scales = new_scales[keep]
+            
         if new_rot is not None:
-            rotations = pc.rotation_activation(new_rot[keep])
+            new_rot = new_rot[keep]
         if new_colors is not None:
-            colors_precomp = new_colors[keep]
-        if new_scales_t is not None:
-            scales_t = pc.scaling_activation(new_scales_t[keep])
+            new_colors = new_colors[keep]
+        if not pc.use_scale_t_weight and  new_scales_t is not None:
+            new_scales_t = new_scales_t[keep]
         if new_rot_r is not None:
-            rotations_r = pc.rotation_activation(new_rot_r[keep])
-        if new_ts is not None:
-            ts = new_ts[keep]
+            new_rot_r = new_rot_r[keep]
+        if not pc.use_t_weight and new_ts is not None:
+            new_ts = new_ts[keep]
+        
+
+        means3D = new_means3D
+        shs     = torch.cat((new_sh_dc, new_sh_rest), dim=1)
+        if pc.use_t_weight:
+            ts = new_ts
+        if pc.use_opacity_weight:
+            opacity = pc.opacity_activation(new_opacity)
+        if pc.use_scale_t_weight:
+            scales_t = pc.scaling_activation(new_scales_t)
+
+
+        if not pc.use_opacity_weight and new_opacity is not None:
+            opacity = pc.opacity_activation(new_opacity)
+        if new_scales is not None:
+            scales = pc.scaling_activation(new_scales)
+        if new_rot is not None:
+            rotations = pc.rotation_activation(new_rot)
+        if new_colors is not None:
+            colors_precomp = new_colors
+        if not pc.use_scale_t_weight and new_scales_t is not None:
+            scales_t = pc.scaling_activation(new_scales_t)
+        if new_rot_r is not None:
+            rotations_r = pc.rotation_activation(new_rot_r)
+        if not pc.use_t_weight and new_ts is not None:
+            ts = new_ts
 
         means2D = torch.zeros_like(means3D, dtype=means3D.dtype, requires_grad=True, device="cuda") + 0
         flow_2d = torch.zeros_like(means3D[:,:2], device="cuda")
 
 
-    ####
+    
     # Prefilter
     if pipe.compute_cov3D_python and pc.gaussian_dim == 4:
         mask = marginal_t[:,0] > 0.05
@@ -288,6 +396,20 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         rotations_r = rotations_r,
         cov3D_precomp = cov3D_precomp)
 
+    
+    if pipe.env_map_res:
+        assert pc.env_map is not None
+        R = 60
+        rays_o, rays_d = viewpoint_camera.get_rays()
+        delta = ((rays_o*rays_d).sum(-1))**2 - (rays_d**2).sum(-1)*((rays_o**2).sum(-1)-R**2)
+        assert (delta > 0).all()
+        t_inter = -(rays_o*rays_d).sum(-1)+torch.sqrt(delta)/(rays_d**2).sum(-1)
+        xyz_inter = rays_o + rays_d * t_inter.unsqueeze(-1)
+        tu = torch.atan2(xyz_inter[...,1:2], xyz_inter[...,0:1]) / (2 * torch.pi) + 0.5 # theta
+        tv = torch.acos(xyz_inter[...,2:3] / R) / torch.pi
+        texcoord = torch.cat([tu, tv], dim=-1) * 2 - 1
+        bg_color_from_envmap = F.grid_sample(pc.env_map[None], texcoord[None])[0] # 3,H,W
+        rendered_image = rendered_image + (1 - alpha) * bg_color_from_envmap
     
     if pipe.compute_cov3D_python and pc.gaussian_dim == 4:
         radii_all = radii.new_zeros(mask.shape)

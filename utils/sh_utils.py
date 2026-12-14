@@ -126,8 +126,6 @@ def eval_shfs_4d(deg, deg_t, sh, dirs, dirs_t, l = torch.pi):
         [..., C]
     """
     assert deg <= 4 and deg >= 0
-    # coeff = (deg + 1) ** 2
-    # assert sh.shape[-1] >= coeff
 
     l0m0 = C0
     result = l0m0 * sh[..., 0]

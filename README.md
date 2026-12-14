@@ -18,32 +18,36 @@ We ran the experiments in the following environment:
 - pytorch: 2.5.1  ( > 2.5.0 is required for svq)
 - GPU: RTX 3090
 ```
+The code has also been tested with CUDA 12.8 / PyTorch 2.7.1 on NVIDIA B200.
 
 ###  1. Installation
 ```
 conda create -n OMG4 python=3.11
 conda activate OMG4
-pip install -r requirement.txt
+pip install "setuptools<75"
+pip install -r requirements.txt
 ```
+The CUDA rasterizer (`diff-gaussian-rasterization`) is compiled automatically on the first run.
 
 Then, please download the pretrained 4D-GS weight and gradients.  
 You can download the weights from [Google Drive](https://drive.google.com/drive/folders/1WB7WYOUlvemfYZE35lkl_WV4fiF3p68v?usp=sharing).
 
 
 ### 2. Data preparation
-Data preprocessing follows the method used in [4D-GS](https://github.com/fudan-zvg/4d-gaussian-splatting).
-Run the following command to prepare the data:
-```
-python scripts/n3v2blender.py data/N3V/$scene_name
-```
 
-The directory data/N3V/$scene_name should contain the following files before preprocessing:
+#### N3DV
+Download a scene from [Neural 3D Video](https://github.com/facebookresearch/Neural_3D_Video) and place it under `data/N3V/$scene_name`:
 ```
 data/N3V/$scene_name
 ├── cam00.mp4
 ├── cam01.mp4
 ├── ...
 └── poses_bounds.npy
+```
+
+Data preprocessing follows the method used in [4D-GS](https://github.com/fudan-zvg/4d-gaussian-splatting):
+```
+python script/npy2pose.py data/N3V/$scene_name
 ```
 
 After running the script, the directory structure will look like this:
@@ -60,6 +64,45 @@ data/N3V/$scene_name
     ├── cam00_0001.png
     ├── ...
 ```
+The N3DV configs train and evaluate at half resolution (1352x1014, `resolution: 2`).
+
+#### ENeRF-Outdoor
+Request the dataset from [ENeRF](https://github.com/zju3dv/ENeRF/blob/master/docs/enerf_outdoor.md) and place a sequence under `data/enerf_outdoor_raw/$scene_name`:
+```
+data/enerf_outdoor_raw/$scene_name
+├── images
+│   ├── 00
+│   │   ├── 000000.jpg
+│   │   ├── ...
+│   ├── ...
+│   └── 17
+└── optimized
+    ├── intri.yml
+    └── extri.yml
+```
+
+Each sequence is split into 300-frame chunks (`--start 0, 300, 600, 900`). Undistort a chunk with:
+```
+python script/enerf2undistorted.py \
+  --src data/enerf_outdoor_raw/$scene_name \
+  --dst data/enerf_outdoor/$scene_name \
+  --start 0 --num_frames 300
+```
+
+which produces:
+```
+data/enerf_outdoor/$scene_name
+├── undistorted
+│   ├── c000_f000000.png
+│   ├── ...
+├── dense_manual
+│   ├── cameras.txt
+│   └── images.txt
+└── colmap_0
+    └── dense
+        └── points3d.ply
+```
+View 8 is held out as the test view.
 
 ### 3. Training
 Gradient (2D mean, t) should be calculated in advance to sample important Gaussians.
@@ -81,12 +124,33 @@ python train.py \
 ```
 You can check the result (w/ various metrics, encoded model size, etc.) at **./res.txt**
 
+The sampling ratio and pruning threshold are read from the config (`keep_ratio`, `v_cutoff`, `t_cutoff`) and can be overridden with `--GS` and `--GP`.
+
+For ENeRF-Outdoor, pass the first frame of the chunk with `--start_frame`:
+```
+python train.py \
+  --config ./configs/enerf/actor1_4.yaml \
+  --start_checkpoint PATH_TO_4DGS_PRETRAINED \
+  --grad PATH_TO_GRADIENT \
+  --out_path ./actor1_4_frame0_comp \
+  --start_frame 0 --GS 0.2 --GP 0.9 --beta 3000 --merge_skip_ops \
+  --net_lr 0.001 --net_feature_lr 0.0025
+```
+
 ### 4. Evaluation
 At the end of training, the evaluation process is implemented. Or you can evaluate the trained model with the encoded "comp.xz" file with the following command
 ```
 python test.py \
 --config ./configs/dynerf/cook_spinach.yaml \
 --comp_checkpoint ./cook_spinach_comp/comp.xz
+```
+
+For ENeRF-Outdoor:
+```
+python test.py \
+--config ./configs/enerf/actor1_4.yaml \
+--comp_checkpoint ./actor1_4_frame0_comp/comp.xz \
+--start_frame 0
 ```
 
 The weights reported in our paper are available for download on [Google Drive](https://drive.google.com/drive/folders/1WB7WYOUlvemfYZE35lkl_WV4fiF3p68v?usp=sharing).

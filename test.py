@@ -43,7 +43,7 @@ import lzma
 import pickle
 
 
-def test_comp(dataset, opt, pipe, gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, comp_checkpoint):
+def test_comp(dataset, opt, pipe, gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, comp_checkpoint, start_frame=0):
     
 
     if dataset.frame_ratio > 1:
@@ -51,14 +51,13 @@ def test_comp(dataset, opt, pipe, gaussian_dim, time_duration, num_pts, num_pts_
     
     first_iter = 0
     gaussians = GaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, rot_4d=rot_4d, force_sh_3d=force_sh_3d, sh_degree_t=2 if pipe.eval_shfs_4d else 0)
-    scene = Scene(dataset, gaussians, num_pts=num_pts, num_pts_ratio=num_pts_ratio, time_duration=time_duration)
+    scene = Scene(dataset, gaussians, num_pts=num_pts, num_pts_ratio=num_pts_ratio, time_duration=time_duration, start_frame=start_frame)
     gaussians.training_setup(opt)
     
     os.makedirs(scene.model_path, exist_ok=True)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-
 
 
     xz_path = comp_checkpoint
@@ -105,15 +104,10 @@ def test_comp(dataset, opt, pipe, gaussian_dim, time_duration, num_pts, num_pts_
         psnr_sum += test_psnr
 
 
-
     mean_psnr = psnr_sum / len(test_dataset)
     print(secs,  len(test_dataset), (( len(test_dataset)) / secs))
     print(f"[INFO] Mean PSNR: {mean_psnr:.2f} dB")
     print(f"[INFO] Avg Render Time: {secs/len(test_dataset):.4f} sec/frame")
-
-
-
-
 
 
 def setup_seed(seed):
@@ -149,6 +143,7 @@ if __name__ == "__main__":
     parser.add_argument("--start_checkpoint", type=str, default = None)
     parser.add_argument("--comp_checkpoint", type=str, default = None)
     parser.add_argument("--out_path", type=str, default = None)
+    parser.add_argument("--start_frame", type=int, default=0)
 
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
@@ -175,7 +170,7 @@ if __name__ == "__main__":
     safe_state(args.quiet)
 
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    test_comp(lp.extract(args), op.extract(args), pp.extract(args), args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.comp_checkpoint)
+    test_comp(lp.extract(args), op.extract(args), pp.extract(args), args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.comp_checkpoint, args.start_frame)
 
     # All done
     print("\nTraining complete.")
