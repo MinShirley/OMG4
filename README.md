@@ -126,12 +126,12 @@ You can check the result (w/ various metrics, encoded model size, etc.) at **./r
 
 The sampling ratio and pruning threshold are read from the config (`keep_ratio`, `v_cutoff`, `t_cutoff`) and can be overridden with `--GS` and `--GP`.
 
-For ENeRF-Outdoor, pass the first frame of the chunk with `--start_frame`:
+For ENeRF-Outdoor, pretrained 4D-GS weights are not provided; train a 4D-GS model on each 300-frame chunk first.
+Pass the first frame of the chunk with `--start_frame`. If `--grad` is omitted, the gradients are computed at the start of training (or use `compute_gradient.py` with the same `--start_frame`):
 ```
 python train.py \
   --config ./configs/enerf/actor1_4.yaml \
   --start_checkpoint PATH_TO_4DGS_PRETRAINED \
-  --grad PATH_TO_GRADIENT \
   --out_path ./actor1_4_frame0_comp \
   --start_frame 0 --GS 0.2 --GP 0.9 --beta 3000 --merge_skip_ops \
   --net_lr 0.001 --net_feature_lr 0.0025
