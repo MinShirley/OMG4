@@ -153,7 +153,33 @@ python test.py \
 --start_frame 0
 ```
 
-The weights reported in our paper are available for download on [Google Drive](https://drive.google.com/drive/folders/1WB7WYOUlvemfYZE35lkl_WV4fiF3p68v?usp=sharing).
+The weights reported in our paper are available for download on [Google Drive](https://drive.google.com/drive/folders/15uj27s0G25wePbT5zL4PRe6CWbeTrbKJ?usp=sharing):
+```
+OMG4_RTGS_weights
+├── N3DV
+│   ├── GS0.2_GP0.7
+│   │   ├── coffee_martini.xz
+│   │   ├── cook_spinach.xz
+│   │   └── ...
+│   ├── GS0.2_GP0.8
+│   ├── GS0.2_GP0.9
+│   └── GS0.3_GP0.9
+└── ENeRF
+    ├── actor1_4_frame0.xz
+    ├── actor1_4_frame300.xz
+    └── ...
+```
+Each N3DV folder corresponds to a sampling ratio (`--GS`) / pruning threshold (`--GP`) setting. ENeRF-Outdoor checkpoints are named `$scene_frame$start`; evaluate them with the matching `--start_frame`:
+```
+python test.py \
+--config ./configs/dynerf/cook_spinach.yaml \
+--comp_checkpoint ./OMG4_RTGS_weights/N3DV/GS0.2_GP0.7/cook_spinach.xz
+
+python test.py \
+--config ./configs/enerf/actor1_4.yaml \
+--comp_checkpoint ./OMG4_RTGS_weights/ENeRF/actor1_4_frame300.xz \
+--start_frame 300
+```
 
 To evaluate OMG4-FTGS using a trained model, you can use the provided checkpoints.
 The checkpoints are available on [Google Drive](https://drive.google.com/drive/folders/1WB7WYOUlvemfYZE35lkl_WV4fiF3p68v?usp=sharing).
