@@ -191,10 +191,29 @@ python test.py \
 ```
 
 To evaluate OMG4-FTGS using a trained model, you can use the provided checkpoints.
-The checkpoints are available on [Google Drive](https://drive.google.com/drive/folders/1WB7WYOUlvemfYZE35lkl_WV4fiF3p68v?usp=sharing).
+The checkpoints are available on [Google Drive](https://drive.google.com/drive/folders/1PeAm26s6p-VvZyH2TP7wLodXENk5w8QJ?usp=sharing):
+```
+OMG4_FTGS_weights
+└── N3DV
+    ├── Large
+    │   ├── coffee_martini.xz
+    │   ├── cook_spinach.xz
+    │   └── ...
+    ├── Medium
+    ├── Small
+    └── Tiny
+```
+
+| Model | `--GS` | `--GP` |
+|---|---|---|
+| Large | 0.5 | 0.6 |
+| Medium | 0.7 | 0.8 |
+| Small | 0.5 | 0.8 |
+| Tiny | 0.4 | 0.8 |
+
 ```
 python -m OMG4_FTGS.test \
-    --comp_checkpoint ./OMG4-FTGS_weights/cook_spinach.xz \
+    --comp_checkpoint ./OMG4_FTGS_weights/N3DV/Large/cook_spinach.xz \
     --data_path data/N3V/cook_spinach
 ```
 
