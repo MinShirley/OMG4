@@ -197,3 +197,12 @@ python -m OMG4_FTGS.test \
     --comp_checkpoint ./OMG4-FTGS_weights/cook_spinach.xz \
     --data_path data/N3V/cook_spinach
 ```
+
+For ENeRF-Outdoor, use the data produced by `script/enerf2undistorted.py` and pass the first frame of the chunk with `--start_frame`:
+```
+python -m OMG4_FTGS.test \
+    --comp_checkpoint PATH_TO_FTGS_CHECKPOINT \
+    --data_path data/enerf_outdoor/actor1_4 \
+    --start_frame 0
+```
+OMG4-FTGS renders with [gsplat](https://github.com/nerfstudio-project/gsplat), whose CUDA kernels are compiled on the first run.

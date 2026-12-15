@@ -9,6 +9,7 @@ imageio
 lpips
 scikit-learn<1.7
 opencv-python-headless
+gsplat==1.5.3
 
 --extra-index-url=https://pypi.nvidia.com
 rmm-cu12==25.2.*
