@@ -8,10 +8,10 @@ Output:
     <dst>/undistorted/c{cam:03d}_f{frame:06d}.png      undistorted frames
     <dst>/dense_manual/cameras.txt, images.txt         COLMAP text model (one shared PINHOLE camera)
     <dst>/colmap_{start}/dense/points3d.ply            initial point cloud
+    <dst>/optimized/intri.yml, extri.yml               copy of the calibration (used by OMG4-FTGS)
 
-Every view is undistorted to a pinhole camera with the focal lengths given by --fx/--fy
-(defaults: the values used to train the released ENeRF-Outdoor checkpoints), keeping the
-view's own principal point rescaled by the same factor.
+Every view is undistorted to the same pinhole camera given by --fx/--fy/--cx/--cy
+(defaults: the camera used to train the released ENeRF-Outdoor checkpoints).
 
 Usage:
     python script/enerf2undistorted.py --src data/enerf_outdoor_raw/actor1_4 \
@@ -19,6 +19,7 @@ Usage:
 """
 import argparse
 import os
+import shutil
 from multiprocessing import Pool
 
 import cv2
@@ -92,6 +93,8 @@ def main():
     parser.add_argument("--num_frames", type=int, default=300)
     parser.add_argument("--fx", type=float, default=2168.06)
     parser.add_argument("--fy", type=float, default=2156.122)
+    parser.add_argument("--cx", type=float, default=971.904)
+    parser.add_argument("--cy", type=float, default=532.655)
     parser.add_argument("--ply", type=str, default="", help="optional initial point cloud to copy instead of a random one")
     parser.add_argument("--workers", type=int, default=18)
     args = parser.parse_args()
@@ -100,18 +103,19 @@ def main():
     first = cv2.imread(os.path.join(args.src, "images", names[0], f"{args.start:06d}.jpg"))
     h, w = first.shape[:2]
 
+    K_undist = np.array([[args.fx, 0, args.cx], [0, args.fy, args.cy], [0, 0, 1]])
+
     def new_K(K):
-        # Keep each view's principal point, rescaled with the focal length. The loader only
-        # stores FoV (it assumes a centred principal point), and the released checkpoints were
-        # trained on images undistorted this way, so this must stay as is to reproduce them.
-        sx, sy = args.fx / K[0, 0], args.fy / K[1, 1]
-        return np.array([[args.fx, 0, K[0, 2] * sx], [0, args.fy, K[1, 2] * sy], [0, 0, 1]])
+        return K_undist
 
     undist_dir = os.path.join(args.dst, "undistorted")
     model_dir = os.path.join(args.dst, "dense_manual")
     ply_dir = os.path.join(args.dst, f"colmap_{args.start}", "dense")
-    for d in (undist_dir, model_dir, ply_dir):
+    calib_dir = os.path.join(args.dst, "optimized")
+    for d in (undist_dir, model_dir, ply_dir, calib_dir):
         os.makedirs(d, exist_ok=True)
+    for name in ("intri.yml", "extri.yml"):
+        shutil.copyfile(os.path.join(args.src, "optimized", name), os.path.join(calib_dir, name))
 
     with open(os.path.join(model_dir, "cameras.txt"), "w") as f:
         for i, name in enumerate(names):

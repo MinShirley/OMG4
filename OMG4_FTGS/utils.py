@@ -33,3 +33,16 @@ def load_caminfo(args):
 
     return extrinsics, intrinsic
 
+
+
+def load_enerf_caminfo(path, test_cam=8):
+    """World-to-camera matrix and intrinsics of the ENeRF-Outdoor test view (OpenCV calibration)."""
+    import cv2
+    intri = cv2.FileStorage(os.path.join(path, "optimized", "intri.yml"), cv2.FILE_STORAGE_READ)
+    extri = cv2.FileStorage(os.path.join(path, "optimized", "extri.yml"), cv2.FILE_STORAGE_READ)
+    name = f"{test_cam:02d}"
+    w2c = np.eye(4)
+    w2c[:3, :3] = extri.getNode(f"Rot_{name}").mat()
+    w2c[:3, 3] = extri.getNode(f"T_{name}").mat().ravel()
+    intrinsic = intri.getNode(f"K_{name}").mat()
+    return w2c[None], intrinsic

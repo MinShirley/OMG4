@@ -9,6 +9,7 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 
+import os
 import random
 import torch
 import sys
@@ -33,7 +34,7 @@ from OMG4_FTGS.utils import *
 from OMG4_FTGS.dataloader import *
 from OMG4_FTGS._gaussians import *
 
-def test_comp(path, comp_checkpoint):
+def test_comp(path, comp_checkpoint, start_frame=0):
     xz_path = comp_checkpoint
 
     print("load checkpoint")
@@ -45,8 +46,12 @@ def test_comp(path, comp_checkpoint):
 
 
     psnr_sum = 0.0
-    test_dataset = load_test_dataset(path)
-    w2c, K_s = load_caminfo(args)
+    if os.path.exists(os.path.join(path, "undistorted")):
+        test_dataset = load_enerf_test_dataset(path, start_frame=start_frame)
+        w2c, K_s = load_enerf_caminfo(path)
+    else:
+        test_dataset = load_test_dataset(path)
+        w2c, K_s = load_caminfo(args)
 
     for idx in range(len(test_dataset)):
         viewpoint = test_dataset[idx]
@@ -80,12 +85,13 @@ if __name__ == "__main__":
     parser.add_argument("--comp_checkpoint", type=str, default = None)
     parser.add_argument("--data_path", type=str, default = None)
     parser.add_argument("--resolution", type=int, default = 2)
+    parser.add_argument("--start_frame", type=int, default = 0)
 
     args = parser.parse_args(sys.argv[1:])
 
     
     print("Testing " + args.data_path)
-    test_comp(args.data_path, args.comp_checkpoint)
+    test_comp(args.data_path, args.comp_checkpoint, args.start_frame)
 
     # All done
     print("\nTesting complete.")

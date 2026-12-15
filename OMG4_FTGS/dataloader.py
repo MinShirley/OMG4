@@ -32,3 +32,13 @@ def load_test_dataset(path, EXT="png"):
             image_path = image_path, H=H, W=W, timestamp=frame['time']
         ))
     return test_dataset
+
+def load_enerf_test_dataset(path, start_frame=0, num_frames=300, test_cam=8, fps=60.0):
+    """ENeRF-Outdoor test view, read from the output of script/enerf2undistorted.py."""
+    test_dataset = []
+    for frame in range(start_frame, start_frame + num_frames):
+        image_path = os.path.join(path, "undistorted", f"c{test_cam:03d}_f{frame:06d}.png")
+        img = decode_image(image_path, mode=ImageReadMode.RGB)
+        _, H, W = img.shape
+        test_dataset.append(Camera(image_path=image_path, H=H, W=W, timestamp=frame / fps, downsample=1))
+    return test_dataset
